@@ -26,10 +26,13 @@ jobs:
           chmod +x fuzz_macros.sh
           ./fuzz_macros.sh
 
-      - name: Build binary
+      - name: Run unit tests
         run: |
           cc nob.c -o nob
-          ./nob dev
+          ./nob test
+
+      - name: Build binary
+        run: ./nob dev
 
       - name: Commit and push sfte.h
         if: github.event_name == 'push'

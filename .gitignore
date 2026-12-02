@@ -1,4 +1,5 @@
 /nob
+/tests/bin/
 /sfte
 /sfte-present
 /vendor/xdg-shell.c
