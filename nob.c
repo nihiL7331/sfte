@@ -264,12 +264,52 @@ static uint8_t build_amalgamation(const char *input_path, const char *output_pat
     return ok;
 }
 
+static int run_tests(void) {
+    Nob_File_Paths files = {0};
+    Nob_Cmd cmd = {0};
+    bool res = true;
+    size_t tests_run = 0;
+
+    if (!nob_read_entire_dir("tests", &files)) goto cleanup;
+    if (!nob_mkdir_if_not_exists("tests/bin")) goto cleanup;
+
+    for (size_t i = 0; i < files.count; ++i) {
+        Nob_String_View name = nob_sv_from_cstr(files.items[i]);
+        if (!nob_sv_starts_with(name, nob_sv_from_cstr("test_")) ||
+            !nob_sv_ends_with_cstr(name, ".c"))
+            continue;
+
+        const char *src = nob_temp_sprintf("tests/%s", files.items[i]);
+        const char *bin = nob_temp_sprintf("tests/bin/%.*s", (int)(name.count - 2), name.data);
+        nob_cmd_append(&cmd, "cc", "-std=c11", "-D_GNU_SOURCE", "-I.", src, "-o", bin, "-lm");
+        if (!nob_cmd_run_sync(cmd)) goto cleanup;
+        cmd.count = 0;
+
+        nob_cmd_append(&cmd, bin);
+        if (!nob_cmd_run_sync(cmd)) goto cleanup;
+        cmd.count = 0;
+        ++tests_run;
+    }
+
+    if (tests_run == 0) {
+        nob_log(NOB_ERROR, "No test_*.c files found in tests/");
+        goto cleanup;
+    }
+    res = 0;
+
+cleanup:
+    nob_da_free(cmd);
+    nob_da_free(files);
+    return res;
+}
+
 static void print_usage(const char *program) {
     nob_log(NOB_INFO,
             "usage: %s <mode>\n"
             "\t- mode=install: compiles from 'sfte.h' and installs the app on the system.\n"
             "\t- mode=build:   compiles from 'sfte.h' without installation.\n"
-            "\t- mode=dev:     compiles from 'sfte_dev.h' and builds the amalgamation file.\n",
+            "\t- mode=dev:     compiles from 'sfte_dev.h' and builds the amalgamation file.\n"
+            "\t- mode=test:    compiles and runs the standalone tests.\n",
             program);
 }
 
@@ -283,6 +323,8 @@ int main(int argc, char **argv) {
     }
 
     const char *mode_str = nob_shift_args(&argc, &argv);
+    if (!strcmp(mode_str, "test")) return run_tests();
+
     compile_mode mode;
 
     if (!strcmp(mode_str, "install"))
