@@ -65,5 +65,5 @@
 #include "src/input.h"
 #include "src/render.h"
 #include "src/core.h"
-#include "src/wayland_backend.h"
+#include "src/backends/wayland_backend.h"
 #endif  // SFTE_IMPL
