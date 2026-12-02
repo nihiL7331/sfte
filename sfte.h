@@ -14130,6 +14130,7 @@ static inline uint8_t _sfte_search_clear_shortcut(sfte_ctx *ctx, const sfte_arg 
 #define _SFTE_WAYLAND_PASTE_BIND                                                                   \
     {SFTE_MOD_CTRL | SFTE_MOD_SHIFT, 'v', _sfte_wayland_clipboard_paste, {.v = NULL}},
 #else  // !SFTE_CLIPBOARD || !SFTE_WAYLAND
+#define _SFTE_WAYLAND_COPY_BIND
 #define _SFTE_WAYLAND_PASTE_BIND
 #endif  // !SFTE_CLIPBOARD || !SFTE_WAYLAND
 
