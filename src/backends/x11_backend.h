@@ -3,7 +3,10 @@
 
 #include "src/mux.h"
 #include "src/types.h"
-#include <stdbool.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 
@@ -16,62 +19,29 @@ struct sfte_x11_app {
     int32_t width, height;
 
     uint32_t win_id;
-    sfte_posix_pty ptys[SFTE_MUX_MAX_WINDOWS];
+    sfte_posix_pty pty;
 };
 
-/*
-    Returns the currently active shells file descriptor and process ID.
-*/
-static inline void _sfte_x11_get_pty(sfte_x11_app *app, int32_t **out_fd, pid_t **out_pid) {
-    sfte_ctx *ctx = app->ctx;
-    sfte_mux *mux = &ctx->mux;
-    sfte_posix_pty *pty = &app->ptys[mux->active_idx];
-    if (out_fd) *out_fd = &pty->fd;
-    if (out_pid) *out_pid = &pty->pid;
-}
-
-/*
-    Callback triggered by the emulator core to send bytes back to the shell (PTY).
-*/
 static inline void _sfte_x11_write_cb(void *user_data, const char *data, size_t len) {
-    sfte_x11_app *app = (sfte_x11_app *)user_data;
-    int32_t *fd;
-    _sfte_x11_get_pty(app, &fd, NULL);
-    if (*fd >= 0) (void)write(*fd, data, len);
+    sfte_x11_app *app = user_data;
+    if (app->pty.fd >= 0) (void)write(app->pty.fd, data, len);
 }
 
-static inline void _sfte_x11_pty_spawn(sfte_x11_app *app) {
-    sfte_ctx *ctx = app->ctx;
-#if SFTE_MUX
-    sfte_mux *mux = &ctx->mux;
-#endif  // SFTE_MUX
-    const sfte_config *cfg = &ctx->cfg;
+static void _sfte_x11_close_pty(sfte_posix_pty *pty) {
+    if (pty->fd >= 0) close(pty->fd);
+    if (pty->pid <= 0) return;
 
-    sfte_term *new_term = sfte_term_spawn(ctx);
-    if (!new_term) return;  // Mux is full
+    // closing the master sends SIGHUP
+    // give shell time to exit before forcing it
+    pid_t res = 0;
+    for (unsigned int att = 0; att < 10 && res == 0; ++att) {
+        res = TEMP_FAILURE_RETRY(waitpid(pty->pid, NULL, WNOHANG));
+        if (res == 0) poll(NULL, 0, 10);
+    }
 
-    sfte_get_ideal_size(ctx, cfg->window.init_cols, cfg->window.init_rows, &app->width,
-                        &app->height);
-
-#if SFTE_MUX
-    int8_t idx = sfte_term_get_idx(ctx, new_term);
-    uint8_t prev_idx = mux->active_idx;
-    _SFTE_MUX_SWITCH_FOCUS(ctx, prev_idx, idx);
-#endif  // SFTE_MUX
-
-    int32_t *fd;
-    pid_t *pid;
-    _sfte_x11_get_pty(app, &fd, &pid);
-
-    const sfte_viewport_state *vp = &new_term->viewport;
-    *pid = sfte_posix_pty_spawn(ctx, fd, vp->cols, vp->rows, app->width, app->height);
-
-    if (*pid == -1) {
-        sfte_term_close(ctx, new_term);
-#if SFTE_MUX
-        mux->active_idx = prev_idx;
-#endif  // SFTE_MUX
-        return;
+    if (result == 0) {
+        kill(pty->pid, SIGKILL);
+        res = TEMP_FAILURE_RETRY(waitpid(pty->pid, NULL, 0));
     }
 }
 
@@ -144,6 +114,7 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
 }
 
 static void _sfte_x11_free(sfte_x11_app *app) {
+    _sfte_x11_close_pty(&app->pty);
     if (app->conn) xcb_disconnect(app->conn);
     sfte_free(app->ctx);
     SFTE_FREE(app);
@@ -159,12 +130,8 @@ sfte_x11_app *sfte_x11_init(const sfte_config *cfg) {
 
     app->ctx = sfte_init(_sfte_x11_write_cb, app, cfg);
 
-    for (uint8_t i = 0; i < SFTE_MUX_MAX_WINDOWS; ++i) {
-        sfte_posix_pty *pty = &app->ptys[i];
-
-        pty->fd = -1;
-        pty->pid = -1;
-    }
+    app->pty.fd = -1;
+    app->pty.pid = -1;
 
     sfte_term *term = sfte_term_spawn(app->ctx);
     if (!term || term->viewport.cell_width <= 0 || term->viewport.cell_height <= 0) {
@@ -193,13 +160,9 @@ sfte_ctx *sfte_x11_get_ctx(sfte_x11_app *app) {
     return app ? app->ctx : NULL;
 }
 
-int sfte_x11_run(sfte_x11_app *app) {
-    if (!app) return EXIT_FAILURE;
-
-    int status = EXIT_FAILURE;
+static uint8_t _sfte_x11_window_closed(sfte_x11_app *app) {
     xcb_generic_event_t *event;
-
-    while ((event = xcb_wait_for_event(app->conn))) {
+    while ((event = xcb_poll_for_event(app->conn))) {
         uint8_t closing = 0;
         switch (event->response_type & 0x7f) {  // high bit marks events sent by other client
         case XCB_CLIENT_MESSAGE: {
@@ -215,10 +178,59 @@ int sfte_x11_run(sfte_x11_app *app) {
         }
         }
         free(event);
-        if (closing) {
-            status = EXIT_SUCCESS;
-            break;
+        if (closing) return 1;
+    }
+    return 0;
+}
+
+static int _sfte_x11_loop(sfte_x11_app *app, sfte_term *term) {
+    struct pollfd fds[] = {
+        {.fd = xcb_get_file_descriptor(app->conn), .events = POLLIN},
+        {.fd = app->pty.fd, .events = POLLIN},
+    };
+    uint8_t buf[SFTE_TERM_PTY_BUF_SIZE];
+
+    while (1) {
+        if (_sfte_x11_window_closed(app)) return EXIT_SUCCESS;
+        if (xcb_connection_has_error(app->conn)) return EXIT_FAILURE;
+
+        if (poll(fds, 2, sfte_get_timeout_ms(app->ctx)) < 0) {
+            if (errno == EINTR) continue;
+            return EXIT_FAILURE;
         }
+        sfte_tick(app->ctx);
+
+        if (fds[0].revents && _sfte_x11_window_closed(app)) return EXIT_SUCCESS;
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return EXIT_FAILURE;
+
+        if (fds[1].revents & POLLNVAL) return EXIT_FAILURE;
+        if (!(fds[1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+
+        // drain output on hup, linux PTY masters can report EOF as EIO
+        for (unsigned int read_cnt = 0; read_cnt < SFTE_TERM_PTY_BURST_SIZE; ++read_cnt) {
+            ssize_t len = read(app->pty.fd, buf, sizeof(buf));
+            if (len > 0) {
+                sfte_parse(app->ctx, term, buf, (size_t)len);
+                continue;
+            }
+            if (len == 0 || errno == EIO) return EXIT_SUCCESS;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return EXIT_FAILURE;
+        }
+    }
+}
+
+int sfte_x11_run(sfte_x11_app *app) {
+    if (!app) return EXIT_FAILURE;
+
+    sfte_term *term = sfte_term_get_active(app->ctx);
+    int status = EXIT_FAILURE;
+    if (term->is_allocated) {
+        const sfte_viewport_state *vp = &term->viewport;
+        app->pty.pid = sfte_posix_pty_spawn(app->ctx, &app->pty.fd, vp->cols, vp->rows,
+                                            (uint16_t)app->width, (uint16_t)app->height);
+        if (app->pty.pid > 0) status = _sfte_x11_loop(app, term);
     }
 
     _sfte_x11_free(app);
