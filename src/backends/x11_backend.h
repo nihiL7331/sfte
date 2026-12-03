@@ -1,4 +1,5 @@
 #pragma once
+#define SFTE_X11 1
 #if SFTE_X11
 
 #include "src/mux.h"
@@ -17,6 +18,12 @@ struct sfte_x11_app {
     xcb_atom_t wm_delete_window;
 
     int32_t width, height;
+    uint32_t *pxs;
+    xcb_gcontext_t gc;
+    uint32_t max_up_bytes;
+    uint8_t depth;
+    uint8_t needs_render;
+    uint8_t needs_upload;
 
     uint32_t win_id;
     sfte_posix_pty pty;
@@ -39,7 +46,7 @@ static void _sfte_x11_close_pty(sfte_posix_pty *pty) {
         if (res == 0) poll(NULL, 0, 10);
     }
 
-    if (result == 0) {
+    if (res == 0) {
         kill(pty->pid, SIGKILL);
         res = TEMP_FAILURE_RETRY(waitpid(pty->pid, NULL, 0));
     }
@@ -55,6 +62,96 @@ static xcb_atom_t _sfte_x11_intern_atom(xcb_connection_t *conn, const char *name
     return atom;
 }
 
+static uint8_t _sfte_x11_check_format(const xcb_setup_t *setup, const xcb_screen_t *screen) {
+    const uint32_t one = 1;
+    uint8_t byte_order = *(const uint8_t *)&one ? XCB_IMAGE_ORDER_LSB_FIRST
+                                                : XCB_IMAGE_ORDER_MSB_FIRST;
+
+    if (screen->root_depth != 24 || setup->image_byte_order != byte_order) return 0;
+
+    xcb_format_iterator_t formats = xcb_setup_pixmap_formats_iterator(setup);
+    for (; formats.rem; xcb_format_next(&formats)) {
+        if (formats.data->depth == screen->root_depth) break;
+    }
+
+    if (!formats.rem || formats.data->bits_per_pixel != 32 || formats.data->scanline_pad != 32)
+        return 0;
+
+    xcb_depth_iterator_t depths = xcb_screen_allowed_depths_iterator(screen);
+    for (; depths.rem; xcb_depth_next(&depths)) {
+        if (depths.data->depth != screen->root_depth) continue;
+
+        xcb_visualtype_iterator_t visuals = xcb_depth_visuals_iterator(depths.data);
+
+        for (; visuals.rem; xcb_visualtype_next(&visuals)) {
+            const xcb_visualtype_t *visual = visuals.data;
+
+            if (visual->visual_id == screen->root_visual)
+                return visual->_class == XCB_VISUAL_CLASS_TRUE_COLOR &&
+                       visual->red_mask == 0xff0000 && visual->green_mask == 0x00ff00 &&
+                       visual->blue_mask == 0x0000ff;
+        }
+    }
+
+    return 0;
+}
+
+static uint8_t _sfte_x11_resize(sfte_x11_app *app, int32_t wid, int32_t hei) {
+    // PutImage uses signed coords for start of each upload
+    if (wid <= 0 || wid > INT16_MAX || hei <= 0 || hei > INT16_MAX ||
+        (uint32_t)wid * sizeof(*app->pxs) > app->max_up_bytes)
+        return 0;
+    if (app->pxs && wid == app->width && hei == app->height) return 1;
+
+    uint32_t *pxs = SFTE_CALLOC((size_t)wid * hei, sizeof(*pxs));
+    if (!pxs) return 0;
+
+    SFTE_FREE(app->pxs);
+    app->pxs = pxs;
+    app->width = wid;
+    app->height = hei;
+
+    sfte_resize(app->ctx, wid, hei);
+
+    sfte_term *term = sfte_term_get_active(app->ctx);
+    sfte_posix_pty_resize(term, app->pty.fd, (uint16_t)wid, (uint16_t)hei);
+
+    app->needs_render = 1;
+    app->needs_upload = 1;
+
+    return 1;
+}
+
+static uint8_t _sfte_x11_present(sfte_x11_app *app) {
+    if (app->needs_render) {
+        sfte_damage_rect dmg = {0};
+
+        sfte_render(app->ctx, app->pxs, app->width, app->height, &dmg);
+        if (dmg.w > 0 && dmg.h > 0) app->needs_upload = 1;
+
+        app->needs_render = 0;
+    }
+
+    if (!app->needs_upload) return 1;
+
+    uint32_t row_bytes = (uint32_t)app->width * sizeof(*app->pxs);
+    int32_t rows_per_req = (int32_t)(app->max_up_bytes / row_bytes);
+
+    for (int32_t y = 0; y < app->height; y += rows_per_req) {
+        int32_t rows = app->height - y;
+        if (rows > rows_per_req) rows = rows_per_req;
+
+        xcb_put_image(app->conn, XCB_IMAGE_FORMAT_Z_PIXMAP, app->win_id, app->gc,
+                      (uint16_t)app->width, (uint16_t)rows, 0, (int16_t)y, 0, app->depth,
+                      row_bytes * (uint32_t)rows,
+                      (const uint8_t *)(app->pxs + (size_t)y * app->width));
+    }
+
+    app->needs_upload = 0;
+
+    return xcb_flush(app->conn) > 0;
+}
+
 static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
     if (app == NULL) return 0;
 
@@ -62,12 +159,22 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
     app->conn = xcb_connect(NULL, &screen_num);
     if (xcb_connection_has_error(app->conn)) return 0;
 
-    xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(app->conn));
+    const xcb_setup_t *setup = xcb_get_setup(app->conn);
+    xcb_screen_iterator_t screens = xcb_setup_roots_iterator(setup);
     for (int i = 0; i < screen_num && screens.rem > 0; ++i) xcb_screen_next(&screens);
 
     if (screens.rem == 0) return 0;
 
     xcb_screen_t *screen = screens.data;
+    if (!_sfte_x11_check_format(setup, screen)) return 0;
+    app->depth = screen->root_depth;
+    // use setup limit so these requests work w/o BIG-REQUESTS
+    uint32_t request_bytes = (uint32_t)setup->maximum_request_length * 4;
+    if (request_bytes <= sizeof(xcb_put_image_request_t)) return 0;
+
+    app->max_up_bytes = request_bytes - sizeof(xcb_put_image_request_t);
+
+    if (!_sfte_x11_resize(app, app->width, app->height)) return 0;
 
     app->win_id = xcb_generate_id(app->conn);
     if (app->win_id == UINT32_MAX) return 0;
@@ -83,6 +190,16 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
         (uint16_t)app->height, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, vals);
 
     xcb_generic_error_t *err = xcb_request_check(app->conn, cookie);
+    if (err) {
+        free(err);
+        return 0;
+    }
+
+    app->gc = xcb_generate_id(app->conn);
+    if (app->gc == UINT32_MAX) return 0;
+
+    cookie = xcb_create_gc_checked(app->conn, app->gc, app->win_id, 0, NULL);
+    err = xcb_request_check(app->conn, cookie);
     if (err) {
         free(err);
         return 0;
@@ -116,6 +233,7 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
 static void _sfte_x11_free(sfte_x11_app *app) {
     _sfte_x11_close_pty(&app->pty);
     if (app->conn) xcb_disconnect(app->conn);
+    SFTE_FREE(app->pxs);
     sfte_free(app->ctx);
     SFTE_FREE(app);
 }
@@ -160,25 +278,39 @@ sfte_ctx *sfte_x11_get_ctx(sfte_x11_app *app) {
     return app ? app->ctx : NULL;
 }
 
-static uint8_t _sfte_x11_window_closed(sfte_x11_app *app) {
+static int _sfte_x11_process_events(sfte_x11_app *app) {
     xcb_generic_event_t *event;
     while ((event = xcb_poll_for_event(app->conn))) {
-        uint8_t closing = 0;
+        int status = 0;
         switch (event->response_type & 0x7f) {  // high bit marks events sent by other client
         case XCB_CLIENT_MESSAGE: {
             const xcb_client_message_event_t *message = (const xcb_client_message_event_t *)event;
-            closing = message->window == app->win_id && message->type == app->wm_protocols &&
-                      message->format == 32 && message->data.data32[0] == app->wm_delete_window;
+            status = message->window == app->win_id && message->type == app->wm_protocols &&
+                     message->format == 32 && message->data.data32[0] == app->wm_delete_window;
             break;
         }
         case XCB_DESTROY_NOTIFY: {
             const xcb_destroy_notify_event_t *destroy = (const xcb_destroy_notify_event_t *)event;
-            closing = destroy->window == app->win_id;
+            status = destroy->window == app->win_id;
             break;
         }
+        case XCB_EXPOSE: {
+            const xcb_expose_event_t *expose = (const xcb_expose_event_t *)event;
+            if (expose->window == app->win_id) app->needs_upload = 1;
+            break;
+        }
+        case XCB_CONFIGURE_NOTIFY: {
+            const xcb_configure_notify_event_t *configure = (const xcb_configure_notify_event_t *)
+                event;
+            if (configure->window == app->win_id &&
+                !_sfte_x11_resize(app, configure->width, configure->height))
+                status = -1;
+            break;
+        }
+        case 0: status = -1; break;
         }
         free(event);
-        if (closing) return 1;
+        if (status) return status;
     }
     return 0;
 }
@@ -191,16 +323,17 @@ static int _sfte_x11_loop(sfte_x11_app *app, sfte_term *term) {
     uint8_t buf[SFTE_TERM_PTY_BUF_SIZE];
 
     while (1) {
-        if (_sfte_x11_window_closed(app)) return EXIT_SUCCESS;
-        if (xcb_connection_has_error(app->conn)) return EXIT_FAILURE;
+        int events = _sfte_x11_process_events(app);
+        if (events > 0) return EXIT_SUCCESS;
+        if (events < 0 || xcb_connection_has_error(app->conn) || !_sfte_x11_present(app))
+            return EXIT_FAILURE;
 
         if (poll(fds, 2, sfte_get_timeout_ms(app->ctx)) < 0) {
             if (errno == EINTR) continue;
             return EXIT_FAILURE;
         }
-        sfte_tick(app->ctx);
+        if (sfte_tick(app->ctx)) app->needs_render = 1;
 
-        if (fds[0].revents && _sfte_x11_window_closed(app)) return EXIT_SUCCESS;
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return EXIT_FAILURE;
 
         if (fds[1].revents & POLLNVAL) return EXIT_FAILURE;
@@ -211,6 +344,7 @@ static int _sfte_x11_loop(sfte_x11_app *app, sfte_term *term) {
             ssize_t len = read(app->pty.fd, buf, sizeof(buf));
             if (len > 0) {
                 sfte_parse(app->ctx, term, buf, (size_t)len);
+                app->needs_render = 1;
                 continue;
             }
             if (len == 0 || errno == EIO) return EXIT_SUCCESS;
