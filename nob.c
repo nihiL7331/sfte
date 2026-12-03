@@ -80,6 +80,8 @@ static int compile(build_type build, backend_type backend) {
     Nob_Cmd cmd = {0};
 
     uint8_t is_wayland = (backend == BACKEND_WAYLAND || backend == BACKEND_BOTH);
+    uint8_t is_x11 = (backend == BACKEND_X11 || backend == BACKEND_BOTH);
+
     if (is_wayland && build == BUILD_DEV && gen_wl_headers() == EXIT_FAILURE) return EXIT_FAILURE;
 
     if (nob_file_exists("config.c") <= 0) {
@@ -88,10 +90,11 @@ static int compile(build_type build, backend_type backend) {
     }
 
     nob_cmd_append(&cmd, get_cc(), "-Wall", "-Wextra", "-march=native", "-I.", "config.c", "-o",
-                   "sfte", "-lrt", "-lm", "-D_GNU_SOURCE", "-lutil", "-lxkbcommon", "-std=c11");
+                   "sfte", "-lrt", "-lm", "-D_GNU_SOURCE", "-lutil", "-std=c11");
     append_backend_defs(&cmd, backend);
 
-    if (is_wayland) nob_cmd_append(&cmd, "-lwayland-client");
+    if (is_wayland) nob_cmd_append(&cmd, "-lwayland-client", "-lxkbcommon");
+    if (is_x11) nob_cmd_append(&cmd, "-lxcb");
 
     if (build == BUILD_DEV)
         nob_cmd_append(&cmd, "-DSFTE_DEV_ENV", "-O0", "-g", "-fno-omit-frame-pointer",
