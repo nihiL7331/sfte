@@ -21,8 +21,9 @@
                               Game engine developers, who need an in-game terminal that works.
 
     Both the font backend (by default, stb_truetype) and rendering/I/O backend (by default, Wayland)
-    can be changed by #define SFTE_CUSTOM_BACKEND, #define SFTE_NO_POSIX
-                                                               and #define SFTE_FONT_CUSTOM_BACKEND.
+    can be changed. Font backend by #define SFTE_FONT_CUSTOM_BACKEND and providing callbacks,
+                    Rendering backend by creating own starting point matching sfte_wayland_init.
+    POSIX-based PTY spawning (e.g. for Windows support) can be disabled via #define SFTE_NO_POSIX.
 
     LICENSE
     =======
@@ -66,4 +67,5 @@
 #include "src/render.h"
 #include "src/core.h"
 #include "src/backends/wayland_backend.h"
+#include "src/backends/x11_backend.h"
 #endif  // SFTE_IMPL

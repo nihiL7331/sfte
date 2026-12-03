@@ -3,14 +3,6 @@
 #include <float.h>
 #include <stdint.h>
 
-#ifndef SFTE_CUSTOM_BACKEND
-#ifndef SFTE_WAYLAND
-#define SFTE_WAYLAND 1
-#endif  // SFTE_WAYLAND
-#else   // SFTE_CUSTOM_BACKEND
-#define SFTE_WAYLAND 0
-#endif  // SFTE_CUSTOM_BACKEND
-
 #if SFTE_WAYLAND && !defined(SFTE_XKB_COMMON)
 #define SFTE_XKB_COMMON
 #endif  // SFTE_WAYLAND && !defined(SFTE_XKB_COMMON)

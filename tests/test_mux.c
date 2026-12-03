@@ -1,4 +1,5 @@
-#define SFTE_CUSTOM_BACKEND
+#define SFTE_WAYLAND 0
+#define SFTE_X11 0
 #define SFTE_NO_POSIX 1
 #define SFTE_IMPL
 
