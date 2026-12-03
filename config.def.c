@@ -66,6 +66,15 @@ static const sfte_config cfg = {
 };
 
 int main(void) {
+#if SFTE_WAYLAND
     sfte_wayland_app *app = sfte_wayland_init(&cfg);
+#elif SFTE_X11
+    sfte_x11_app *app = sfte_x11_init(&cfg);
+#endif
+
+#if SFTE_WAYLAND
     return sfte_wayland_run(app);
+#elif SFTE_X11
+    return sfte_x11_run(app);
+#endif
 }

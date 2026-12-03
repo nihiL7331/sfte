@@ -327,3 +327,26 @@ sfte_ctx *sfte_wayland_get_ctx(sfte_wayland_app *app);
 */
 int sfte_wayland_run(sfte_wayland_app *app);
 #endif  // SFTE_WAYLAND
+
+// =================================================================================================
+// >>x11 backend
+// =================================================================================================
+
+#if SFTE_X11
+typedef struct sfte_x11_app sfte_x11_app;
+
+/*
+    Initializes X11, PTY and `sfte_ctx`.
+*/
+sfte_x11_app *sfte_x11_init(const sfte_config *cfg);
+
+/*
+    Exposes the context for runtime configuration.
+*/
+sfte_ctx *sfte_x11_get_ctx(sfte_x11_app *app);
+
+/*
+    Enters the blocking event loop, run it last.
+*/
+int sfte_x11_run(sfte_x11_app *app);
+#endif  // SFTE_X11
