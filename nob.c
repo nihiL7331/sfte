@@ -13,11 +13,21 @@
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
+#ifndef CC
+#define CC "clang"
+#endif  // !defined(CC)
+
 typedef enum {
-    MODE_INSTALL,
-    MODE_BUILD,
-    MODE_DEV,
-} compile_mode;
+    BUILD_DEV,
+    BUILD_RELEASE,
+} build_type;
+
+typedef enum {
+    BACKEND_WAYLAND,
+    BACKEND_X11,
+    BACKEND_BOTH,
+    BACKEND_NONE,
+} backend_type;
 
 static const char *inlined_files[128];
 static size_t inlined_files_cnt = 0;
@@ -32,7 +42,69 @@ static void mark_as_inlined(const char *path) {
     if (inlined_files_cnt < 128) inlined_files[inlined_files_cnt++] = path;
 }
 
-static uint8_t install_target(void) {
+static const char *get_cc(void) {
+    const char *cc = getenv("CC");
+    return cc && *cc ? cc : CC;
+}
+
+static void append_backend_defs(Nob_Cmd *cmd, backend_type backend) {
+#define _APPEND_BACKEND_DEFS(wayland, x11)                                                         \
+    nob_cmd_append(cmd, "-DSFTE_WAYLAND=" #wayland, "-DSFTE_X11=" #x11);
+
+    switch (backend) {
+    case BACKEND_WAYLAND: _APPEND_BACKEND_DEFS(1, 0); break;
+    case BACKEND_X11: _APPEND_BACKEND_DEFS(0, 1); break;
+    case BACKEND_BOTH: _APPEND_BACKEND_DEFS(1, 1); break;
+    case BACKEND_NONE: _APPEND_BACKEND_DEFS(0, 0); break;
+    }
+
+#undef _APPEND_BACKEND_DEFS
+}
+
+static int gen_wl_headers(void) {
+    Nob_Cmd cmd = {0};
+
+    nob_cmd_append(&cmd, "wayland-scanner", "client-header", "vendor/xdg-shell.xml",
+                   "vendor/xdg-shell.h");
+    if (!nob_cmd_run_sync(cmd)) return EXIT_FAILURE;
+    cmd.count = 0;
+
+    nob_cmd_append(&cmd, "wayland-scanner", "private-code", "vendor/xdg-shell.xml",
+                   "vendor/xdg-shell.c");
+    if (!nob_cmd_run_sync(cmd)) return EXIT_FAILURE;
+
+    return EXIT_SUCCESS;
+}
+
+static int compile(build_type build, backend_type backend) {
+    Nob_Cmd cmd = {0};
+
+    uint8_t is_wayland = (backend == BACKEND_WAYLAND || backend == BACKEND_BOTH);
+    if (is_wayland && build == BUILD_DEV && gen_wl_headers() == EXIT_FAILURE) return EXIT_FAILURE;
+
+    if (nob_file_exists("config.c") <= 0) {
+        nob_log(NOB_INFO, "config.c not found, generating from config.def.c");
+        if (!nob_copy_file("config.def.c", "config.c")) return EXIT_FAILURE;
+    }
+
+    nob_cmd_append(&cmd, get_cc(), "-Wall", "-Wextra", "-march=native", "-I.", "config.c", "-o",
+                   "sfte", "-lrt", "-lm", "-D_GNU_SOURCE", "-lutil", "-lxkbcommon", "-std=c11");
+    append_backend_defs(&cmd, backend);
+
+    if (is_wayland) nob_cmd_append(&cmd, "-lwayland-client");
+
+    if (build == BUILD_DEV)
+        nob_cmd_append(&cmd, "-DSFTE_DEV_ENV", "-O0", "-g", "-fno-omit-frame-pointer",
+                       "-fsanitize=address");
+    else
+        nob_cmd_append(&cmd, "-O3", "-flto=auto");
+
+    if (!nob_cmd_run_sync(cmd)) return EXIT_FAILURE;
+
+    return EXIT_SUCCESS;
+}
+
+static int install_target(void) {
     const char *prefix = getenv("PREFIX");
     Nob_String_Builder bin = {0};
     Nob_String_Builder desktop = {0};
@@ -54,7 +126,7 @@ static uint8_t install_target(void) {
             const char *home = getenv("HOME");
             if (!home) {
                 nob_log(NOB_ERROR, "HOME environment variable not set.");
-                return 1;
+                return EXIT_FAILURE;
             }
             nob_sb_append_cstr(&bin, home);
             nob_sb_append_cstr(&bin, "/.local/bin");
@@ -69,13 +141,13 @@ static uint8_t install_target(void) {
     nob_sb_append_null(&desktop);
     nob_sb_append_null(&icon);
 
-    if (!nob_mkdir_if_not_exists(bin.items)) return 1;
-    if (!nob_mkdir_if_not_exists(desktop.items)) return 1;
-    if (!nob_mkdir_if_not_exists(icon.items)) return 1;
+    if (!nob_mkdir_if_not_exists(bin.items)) return EXIT_FAILURE;
+    if (!nob_mkdir_if_not_exists(desktop.items)) return EXIT_FAILURE;
+    if (!nob_mkdir_if_not_exists(icon.items)) return EXIT_FAILURE;
 
     const char *bin_path = nob_temp_sprintf("%s/sfte", bin.items);
     remove(bin_path);  // Unlink the binary before replacing
-    if (!nob_copy_file("sfte", bin_path)) return 1;
+    if (!nob_copy_file("sfte", bin_path)) return EXIT_FAILURE;
 
     const char *desktop_content = "[Desktop Entry]\n"
                                   "Type=Application\n"
@@ -88,7 +160,8 @@ static uint8_t install_target(void) {
                                   "Categories=System;TerminalEmulator;Utility;\n"
                                   "StartupNotify=true\n";
     const char *desktop_path = nob_temp_sprintf("%s/sfte.desktop", desktop.items);
-    if (!nob_write_entire_file(desktop_path, desktop_content, strlen(desktop_content))) return 1;
+    if (!nob_write_entire_file(desktop_path, desktop_content, strlen(desktop_content)))
+        return EXIT_FAILURE;
 
     const char *icon_content = "<?xml version='1.0' encoding='UTF-8' ?>\n"
                                "<svg version='1.1' width='32' height='32' "
@@ -179,19 +252,19 @@ static uint8_t install_target(void) {
                                "<rect x='1' y='29' width='30' height='1' fill='#847E87' />\n"
                                "</svg>\n";
     const char *icon_path = nob_temp_sprintf("%s/sfte.svg", icon.items);
-    if (!nob_write_entire_file(icon_path, icon_content, strlen(icon_content))) return 1;
+    if (!nob_write_entire_file(icon_path, icon_content, strlen(icon_content))) return EXIT_FAILURE;
 
     nob_log(NOB_INFO, "Installation complete.");
     if (geteuid() != 0 && !prefix) nob_log(NOB_WARNING, "Ensure %s is in your $PATH.", bin.items);
 
-    return 0;
+    return EXIT_SUCCESS;
 }
 
-static uint8_t append_amalgamated_file(const char *file_path, Nob_String_Builder *out) {
+static int append_amalgamated_file(const char *file_path, Nob_String_Builder *out) {
     Nob_String_Builder file_buf = {0};
     if (!nob_read_entire_file(file_path, &file_buf)) {
         nob_log(NOB_ERROR, "failed to read file for amalgamation: %s", file_path);
-        return 0;
+        return EXIT_FAILURE;
     }
 
     Nob_String_View sv = nob_sv_from_parts(file_buf.items, file_buf.count);
@@ -226,9 +299,9 @@ static uint8_t append_amalgamated_file(const char *file_path, Nob_String_Builder
                         "/*=== %s =========================================================*/\n",
                         rel_path));
 
-                if (!append_amalgamated_file(rel_path, out)) {
+                if (append_amalgamated_file(rel_path, out) == EXIT_FAILURE) {
                     nob_sb_free(file_buf);
-                    return 0;
+                    return EXIT_FAILURE;
                 }
 
                 nob_sb_append_cstr(out, "\n");
@@ -241,9 +314,9 @@ static uint8_t append_amalgamated_file(const char *file_path, Nob_String_Builder
     }
 
     nob_sb_free(file_buf);
-    return 1;
+    return EXIT_SUCCESS;
 }
-static uint8_t build_amalgamation(const char *input_path, const char *output_path) {
+static int build_amalgamation(const char *input_path, const char *output_path) {
     Nob_String_Builder out = {0};
 
     inlined_files_cnt = 0;
@@ -252,22 +325,22 @@ static uint8_t build_amalgamation(const char *input_path, const char *output_pat
     nob_sb_append_cstr(&out, " * AMALGAMATED RELEASE BUILD - EDIT src/ FILES FOR REPO CHANGES\n");
     nob_sb_append_cstr(&out, " */\n\n");
 
-    if (!append_amalgamated_file(input_path, &out)) {
+    if (append_amalgamated_file(input_path, &out) == EXIT_FAILURE) {
         nob_sb_free(out);
-        return 0;
+        return EXIT_FAILURE;
     }
 
     nob_log(NOB_INFO, "generating amalgamation to %s", output_path);
-    uint8_t ok = nob_write_entire_file(output_path, out.items, out.count);
+    int ok = nob_write_entire_file(output_path, out.items, out.count);
     nob_sb_free(out);
 
-    return ok;
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int run_tests(void) {
+static int run_tests(backend_type backend) {
     Nob_File_Paths files = {0};
     Nob_Cmd cmd = {0};
-    bool res = true;
+    int status = EXIT_FAILURE;
     size_t tests_run = 0;
 
     if (!nob_read_entire_dir("tests", &files)) goto cleanup;
@@ -281,7 +354,8 @@ static int run_tests(void) {
 
         const char *src = nob_temp_sprintf("tests/%s", files.items[i]);
         const char *bin = nob_temp_sprintf("tests/bin/%.*s", (int)(name.count - 2), name.data);
-        nob_cmd_append(&cmd, "cc", "-std=c11", "-D_GNU_SOURCE", "-I.", src, "-o", bin, "-lm");
+        nob_cmd_append(&cmd, get_cc(), "-std=c11", "-D_GNU_SOURCE", "-I.", src, "-o", bin, "-lm");
+        append_backend_defs(&cmd, backend);
         if (!nob_cmd_run_sync(cmd)) goto cleanup;
         cmd.count = 0;
 
@@ -295,83 +369,87 @@ static int run_tests(void) {
         nob_log(NOB_ERROR, "No test_*.c files found in tests/");
         goto cleanup;
     }
-    res = 0;
+    status = EXIT_SUCCESS;
 
 cleanup:
     nob_da_free(cmd);
     nob_da_free(files);
-    return res;
+    return status;
+}
+
+static int get_backends(int argc, char **argv, backend_type *out_comp, backend_type *out_test) {
+    if (argc == 0) {
+        *out_comp = BACKEND_WAYLAND, *out_test = BACKEND_NONE;
+        return EXIT_SUCCESS;
+    } else {
+        const char *be_str = nob_shift_args(&argc, &argv);
+
+        if (!strcmp(be_str, "wayland")) {
+            *out_comp = BACKEND_WAYLAND, *out_test = BACKEND_WAYLAND;
+            return EXIT_SUCCESS;
+        } else if (!strcmp(be_str, "x11")) {
+            *out_comp = BACKEND_X11, *out_test = BACKEND_X11;
+            return EXIT_SUCCESS;
+        } else if (!strcmp(be_str, "both")) {
+            *out_comp = BACKEND_BOTH, *out_test = BACKEND_BOTH;
+            return EXIT_SUCCESS;
+        } else if (!strcmp(be_str, "none")) {
+            *out_comp = BACKEND_NONE, *out_test = BACKEND_NONE;
+            return EXIT_SUCCESS;
+        }
+    }
+
+    return EXIT_FAILURE;
 }
 
 static void print_usage(const char *program) {
-    nob_log(NOB_INFO,
-            "usage: %s <mode>\n"
-            "\t- mode=install: compiles from 'sfte.h' and installs the app on the system.\n"
-            "\t- mode=build:   compiles from 'sfte.h' without installation.\n"
-            "\t- mode=dev:     compiles from 'sfte_dev.h' and builds the amalgamation file.\n"
-            "\t- mode=test:    compiles and runs the standalone tests.\n",
-            program);
+    nob_log(
+        NOB_INFO,
+        "usage: %s <mode> [backend]\n"
+        "\t- mode=install:    compiles from 'sfte.h' and installs the app on the system.\n"
+        "\t- mode=build:      compiles from 'sfte.h' without installation.\n"
+        "\t- mode=dev:        compiles from 'sfte_dev.h' without installation.\n"
+        "\t- mode=amalgamate: buils the amalgamation file from `sfte_dev.h` and `src/` files.\n"
+        "\t- mode=test:       compiles and runs the standalone tests.\n\n"
+        "\t- backend=wayland: compiles or runs tests targetting Wayland (default for compilation)\n"
+        "\t- backend=x11:     compiles or runs tests targetting X11\n"
+        "\t- backend=both:    compiles or runs tests targetting both Wayland and X11\n"
+        "\t- backend=none:    compiles or runs tests targetting neither of built-in backends.\n"
+        "\t                   Use for custom backends. (default for tests)\n",
+        program);
 }
 
 int main(int argc, char **argv) {
     NOB_GO_REBUILD_URSELF(argc, argv);
 
     const char *program = nob_shift_args(&argc, &argv);
-    if (argc != 1) {
+    if (argc == 0 || argc > 3) {
         print_usage(program);
-        return 0;
+        return EXIT_FAILURE;
     }
 
     const char *mode_str = nob_shift_args(&argc, &argv);
-    if (!strcmp(mode_str, "test")) return run_tests();
 
-    compile_mode mode;
-
-    if (!strcmp(mode_str, "install"))
-        mode = MODE_INSTALL;
-    else if (!strcmp(mode_str, "build"))
-        mode = MODE_BUILD;
-    else if (!strcmp(mode_str, "dev"))
-        mode = MODE_DEV;
-    else {
+    backend_type be_comp, be_test;
+    if (get_backends(argc, argv, &be_comp, &be_test) == EXIT_FAILURE) {
         print_usage(program);
-        return 0;
+        return EXIT_FAILURE;
     }
 
-    Nob_Cmd cmd = {0};
-
-    if (mode == MODE_DEV) {
-        nob_cmd_append(&cmd, "wayland-scanner", "client-header", "vendor/xdg-shell.xml",
-                       "vendor/xdg-shell.h");
-        if (!nob_cmd_run_sync(cmd)) return 1;
-        cmd.count = 0;
-
-        nob_cmd_append(&cmd, "wayland-scanner", "private-code", "vendor/xdg-shell.xml",
-                       "vendor/xdg-shell.c");
-        if (!nob_cmd_run_sync(cmd)) return 1;
-        cmd.count = 0;
-
-        if (!build_amalgamation("sfte_dev.h", "sfte.h")) return 1;
+    if (!strcmp(mode_str, "install")) {
+        if (compile(BUILD_RELEASE, be_comp) == EXIT_FAILURE) return EXIT_FAILURE;
+        return install_target();
+    } else if (!strcmp(mode_str, "build"))
+        return compile(BUILD_RELEASE, be_comp);
+    else if (!strcmp(mode_str, "dev"))
+        return compile(BUILD_DEV, be_comp);
+    else if (!strcmp(mode_str, "test"))
+        return run_tests(be_test);
+    else if (!strcmp(mode_str, "amalgamate")) {
+        if (gen_wl_headers() == EXIT_FAILURE) return EXIT_FAILURE;
+        return build_amalgamation("sfte_dev.h", "sfte.h");
+    } else {
+        print_usage(program);
+        return EXIT_FAILURE;
     }
-
-    if (nob_file_exists("config.c") <= 0) {
-        nob_log(NOB_INFO, "config.c not found, generating from config.def.c");
-        if (!nob_copy_file("config.def.c", "config.c")) return 1;
-    }
-
-    nob_cmd_append(&cmd, "clang", "-Wall", "-Wextra", "-march=native", "-I.", "config.c", "-o",
-                   "sfte", "-lwayland-client", "-lrt", "-lm", "-D_GNU_SOURCE", "-lutil",
-                   "-lxkbcommon", "-std=c11");
-
-    if (mode == MODE_DEV)
-        nob_cmd_append(&cmd, "-DSFTE_DEV_ENV", "-O0", "-g", "-fno-omit-frame-pointer",
-                       "-fsanitize=address");
-    else
-        nob_cmd_append(&cmd, "-O3", "-flto=auto");
-
-    if (!nob_cmd_run_sync(cmd)) return 1;
-
-    if (mode == MODE_INSTALL && install_target()) return 1;
-
-    return 0;
 }
