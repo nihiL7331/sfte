@@ -1,7 +1,5 @@
 #pragma once
 
-#define SFTE_WAYLAND 1
-
 #if SFTE_WAYLAND
 
 #include "src/core.h"
