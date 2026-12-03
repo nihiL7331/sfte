@@ -21,15 +21,74 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
+struct sfte_wayland_app {
+    sfte_ctx *ctx;
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_keyboard *keyboard;
+    struct xkb_context *xkb_context;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
+    struct wl_callback *frame_callback;
+#if SFTE_INPUT_SELECTION
+    struct wl_pointer *pointer;
+#endif  // SFTE_INPUT_SELECTION
+#if SFTE_CLIPBOARD
+    struct wl_data_device_manager *data_device_manager;
+    struct wl_data_device *data_device;
+    struct wl_data_source *data_source;
+    struct wl_data_offer *data_offer;
+    char data_offer_mime[64];
+    char *selection_text;
+#endif  // SFTE_CLIPBOARD
+#if SFTE_INPUT_SELECTION || SFTE_CLIPBOARD
+    uint32_t serial;
+#endif  // SFTE_INPUT_SELECTION || SFTE_CLIPBOARD
+    struct xdg_wm_base *xdg_wm_base;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_toplevel *xdg_toplevel;
+    struct wl_buffer *buffer;
+    uint32_t *shm_data;
+    size_t shm_size;
+#if SFTE_TERM_DOUBLE_BUFFER
+    uint32_t *back_buffer;
+#endif  // SFTE_TERM_DOUBLE_BUFFER
+
+    int32_t width, height;
+    int32_t pending_width, pending_height;
+    int32_t mouse_x, mouse_y;
+    double scroll_accum;
+
+    sfte_posix_pty ptys[SFTE_MUX_MAX_WINDOWS];
+
+    int32_t repeat_timer_fd;
+    int32_t repeat_rate;
+    int32_t repeat_delay;
+    uint32_t repeating_key;
+
+    uint8_t running;
+    uint8_t needs_render;
+    uint8_t frame_pending;
+};
+
+static inline void _sfte_wayland_set_title(void *user_data, const char *title) {
+    sfte_wayland_app *app = user_data;
+    xdg_toplevel_set_title(app->xdg_toplevel, title);
+}
+
 /*
     Returns the currently active shells file descriptor and process ID.
 */
 static inline void _sfte_wayland_get_pty(sfte_wayland_app *app, int32_t **out_fd, pid_t **out_pid) {
     sfte_ctx *ctx = app->ctx;
     sfte_mux *mux = &ctx->mux;
-    sfte_wayland_window_backend *backend = &app->win_backends[mux->active_idx];
-    if (out_fd) *out_fd = &backend->pty_fd;
-    if (out_pid) *out_pid = &backend->pty_pid;
+    sfte_posix_pty *pty = &app->ptys[mux->active_idx];
+    if (out_fd) *out_fd = &pty->fd;
+    if (out_pid) *out_pid = &pty->pid;
 }
 
 /*
@@ -77,9 +136,9 @@ static inline void _sfte_wayland_pty_update(sfte_wayland_app *app) {
     sfte_ctx *ctx = app->ctx;
     sfte_mux *mux = &ctx->mux;
     for (uint8_t i = 0; i < SFTE_MUX_MAX_WINDOWS; ++i) {
-        sfte_wayland_window_backend backend = app->win_backends[i];
-        if (mux->terms[i].is_allocated && backend.pty_fd >= 0)
-            sfte_posix_pty_resize(&mux->terms[i], backend.pty_fd, app->width, app->height);
+        sfte_posix_pty pty = app->ptys[i];
+        if (mux->terms[i].is_allocated && pty.fd >= 0)
+            sfte_posix_pty_resize(&mux->terms[i], pty.fd, app->width, app->height);
     }
 }
 
@@ -926,10 +985,10 @@ static inline void _sfte_wayland_loop(sfte_wayland_app *app) {
         uint8_t nfds = 2;
 
         for (uint8_t i = 0; i < SFTE_MUX_MAX_WINDOWS; ++i) {
-            sfte_wayland_window_backend backend = app->win_backends[i];
+            sfte_posix_pty pty = app->ptys[i];
 
-            if (backend.pty_fd >= 0 && mux->terms[i].is_allocated) {
-                fds[nfds] = (struct pollfd){.fd = backend.pty_fd, .events = POLLIN};
+            if (pty.fd >= 0 && mux->terms[i].is_allocated) {
+                fds[nfds] = (struct pollfd){.fd = pty.fd, .events = POLLIN};
                 term_map[nfds - 2] = &mux->terms[i];
                 nfds++;
             }
@@ -958,16 +1017,16 @@ static inline void _sfte_wayland_loop(sfte_wayland_app *app) {
         if (mux->pending_close) {
             mux->pending_close = 0;
 
-            sfte_wayland_window_backend *backend = &app->win_backends[mux->active_idx];
+            sfte_posix_pty *pty = &app->ptys[mux->active_idx];
 
-            if (backend->pty_pid > 0) {
-                kill(backend->pty_pid, SIGHUP);
-                backend->pty_pid = -1;
+            if (pty->pid > 0) {
+                kill(pty->pid, SIGHUP);
+                pty->pid = -1;
             }
 
-            if (backend->pty_fd >= 0) {
-                close(backend->pty_fd);
-                backend->pty_fd = -1;
+            if (pty->fd >= 0) {
+                close(pty->fd);
+                pty->fd = -1;
             }
 
             if (!sfte_term_close(ctx, &mux->terms[mux->active_idx])) app->running = 0;
@@ -1024,9 +1083,9 @@ static inline void _sfte_wayland_loop(sfte_wayland_app *app) {
                     close(cur_fd);
 
                     int8_t idx = sfte_term_get_idx(ctx, target_term);
-                    sfte_wayland_window_backend *backend = &app->win_backends[idx];
-                    backend->pty_fd = -1;
-                    backend->pty_pid = -1;
+                    sfte_posix_pty *pty = &app->ptys[idx];
+                    pty->fd = -1;
+                    pty->pid = -1;
 
                     if (!sfte_term_close(ctx, target_term)) app->running = 0;
                     break;
@@ -1038,9 +1097,9 @@ static inline void _sfte_wayland_loop(sfte_wayland_app *app) {
                     close(cur_fd);
 
                     int8_t idx = sfte_term_get_idx(ctx, target_term);
-                    sfte_wayland_window_backend *backend = &app->win_backends[idx];
-                    backend->pty_fd = -1;
-                    backend->pty_pid = -1;
+                    sfte_posix_pty *pty = &app->ptys[idx];
+                    pty->fd = -1;
+                    pty->pid = -1;
 
                     if (!sfte_term_close(ctx, target_term)) app->running = 0;
                     break;
@@ -1096,6 +1155,7 @@ sfte_wayland_app *sfte_wayland_init(const sfte_config *cfg) {
     sfte_wayland_app *app = (sfte_wayland_app *)SFTE_CALLOC(1, sizeof(sfte_wayland_app));
     app->running = 1;
     app->ctx = sfte_init(_sfte_wayland_write_cb, app, cfg);
+    app->ctx->cb.set_title = _sfte_wayland_set_title;
 
 #if SFTE_CLIPBOARD && SFTE_INPUT_SELECTION && SFTE_CLIPBOARD_OSC52
     app->ctx->cb.osc52_clipboard = _sfte_wayland_osc52_clipboard_cb;
@@ -1105,10 +1165,10 @@ sfte_wayland_app *sfte_wayland_init(const sfte_config *cfg) {
 #endif  // SFTE_INPUT_HYPERLINKS
 
     for (uint8_t i = 0; i < SFTE_MUX_MAX_WINDOWS; ++i) {
-        sfte_wayland_window_backend *backend = &app->win_backends[i];
+        sfte_posix_pty *pty = &app->ptys[i];
 
-        backend->pty_fd = -1;
-        backend->pty_pid = -1;
+        pty->fd = -1;
+        pty->pid = -1;
     }
 
     _sfte_wayland_load(app);

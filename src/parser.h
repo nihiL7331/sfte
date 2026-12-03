@@ -7,9 +7,6 @@
 #include "src/sixel.h"
 #include "src/types.h"
 #include "src/util.h"
-#if SFTE_WAYLAND
-#include "vendor/xdg-shell.h"
-#endif  // SFTE_WAYLAND
 
 typedef enum {
     VT_GROUND,     // normal
@@ -966,12 +963,7 @@ static inline void _sfte_csi_exec_xtwinops(sfte_term *term, uint16_t *p) {
         snprintf(saved->title[s_idx], sizeof(saved->title[s_idx]), "%s", term->title);
     else if (p[0] == 23) {
         snprintf(term->title, sizeof(term->title), "%s", saved->title[s_idx]);
-        // TODO:
-        // Make a callback that gets called here for custom backends support.
-#if SFTE_WAYLAND
-        sfte_wayland_app *app = (sfte_wayland_app *)cb->user_data;
-        xdg_toplevel_set_title(app->xdg_toplevel, term->title);
-#endif  // SFTE_WAYLAND
+        if (cb->set_title) cb->set_title(cb->user_data, term->title);
     }
 }
 

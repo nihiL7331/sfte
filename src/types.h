@@ -434,6 +434,7 @@ typedef struct sfte_callbacks {
     sfte_write_cb write;
     sfte_bell_cb bell;
     sfte_progress_cb progress;
+    void (*set_title)(void *user_data, const char *title);
 #if SFTE_CLIPBOARD_OSC52
     sfte_osc52_clipboard_cb osc52_clipboard;
 #endif  // SFTE_CLIPBOARD_OSC52
@@ -587,66 +588,12 @@ struct sfte_ctx {
     uint32_t palette[256];
 };
 
-#if SFTE_WAYLAND
-typedef struct sfte_wayland_window_backend {
-    int32_t pty_fd;  // Master file descriptor to read/write from
-    pid_t pty_pid;   // PID of shell
-} sfte_wayland_window_backend;
-
-struct sfte_wayland_app {
-    sfte_ctx *ctx;
-    struct wl_display *display;
-    struct wl_registry *registry;
-    struct wl_compositor *compositor;
-    struct wl_shm *shm;
-    struct wl_seat *seat;
-    struct wl_keyboard *keyboard;
-    struct xkb_context *xkb_context;
-    struct xkb_keymap *xkb_keymap;
-    struct xkb_state *xkb_state;
-    struct wl_callback *frame_callback;
-#if SFTE_INPUT_SELECTION
-    struct wl_pointer *pointer;
-#endif  // SFTE_INPUT_SELECTION
-#if SFTE_CLIPBOARD
-    struct wl_data_device_manager *data_device_manager;
-    struct wl_data_device *data_device;
-    struct wl_data_source *data_source;
-    struct wl_data_offer *data_offer;
-    char data_offer_mime[64];
-    char *selection_text;
-#endif  // SFTE_CLIPBOARD
-#if SFTE_INPUT_SELECTION || SFTE_CLIPBOARD
-    uint32_t serial;
-#endif  // SFTE_INPUT_SELECTION || SFTE_CLIPBOARD
-    struct xdg_wm_base *xdg_wm_base;
-    struct wl_surface *surface;
-    struct xdg_surface *xdg_surface;
-    struct xdg_toplevel *xdg_toplevel;
-    struct wl_buffer *buffer;
-    uint32_t *shm_data;
-    size_t shm_size;
-#if SFTE_TERM_DOUBLE_BUFFER
-    uint32_t *back_buffer;
-#endif  // SFTE_TERM_DOUBLE_BUFFER
-
-    int32_t width, height;
-    int32_t pending_width, pending_height;
-    int32_t mouse_x, mouse_y;
-    double scroll_accum;
-
-    sfte_wayland_window_backend win_backends[SFTE_MUX_MAX_WINDOWS];
-
-    int32_t repeat_timer_fd;
-    int32_t repeat_rate;
-    int32_t repeat_delay;
-    uint32_t repeating_key;
-
-    uint8_t running;
-    uint8_t needs_render;
-    uint8_t frame_pending;
-};
-#endif  // SFTE_WAYLAND
+#if SFTE_WAYLAND || SFTE_X11
+typedef struct sfte_posix_pty {
+    int32_t fd;  // Master file descriptor to read/write from
+    pid_t pid;   // PID of shell
+} sfte_posix_pty;
+#endif  // SFTE_WAYLAND || SFTE_X11
 
 typedef struct sfte_resize_buffers {
     sfte_cell *main_grid;
