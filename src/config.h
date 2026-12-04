@@ -3,9 +3,9 @@
 #include <float.h>
 #include <stdint.h>
 
-#if SFTE_WAYLAND && !defined(SFTE_XKB_COMMON)
+#if (SFTE_WAYLAND || SFTE_X11) && !defined(SFTE_XKB_COMMON)
 #define SFTE_XKB_COMMON
-#endif  // SFTE_WAYLAND && !defined(SFTE_XKB_COMMON)
+#endif
 
 // default value for SFTE_IMG_KITTY is 1, so if it's undefined its 1
 #if !defined(SFTE_IMG_KITTY) || SFTE_IMG_KITTY

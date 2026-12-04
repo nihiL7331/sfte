@@ -1,5 +1,4 @@
 #pragma once
-#define SFTE_X11 1
 #if SFTE_X11
 
 #include "src/mux.h"
@@ -10,12 +9,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#include <xcb/xkb.h>
+#include <xkbcommon/xkbcommon-x11.h>
 
 struct sfte_x11_app {
     sfte_ctx *ctx;
     xcb_connection_t *conn;
     xcb_atom_t wm_protocols;
     xcb_atom_t wm_delete_window;
+    struct xkb_context *xkb_context;
+    struct xkb_state *xkb_state;
+    int32_t xkb_device_id;
+    uint8_t xkb_event;
 
     int32_t width, height;
     uint32_t *pxs;
@@ -152,6 +157,82 @@ static uint8_t _sfte_x11_present(sfte_x11_app *app) {
     return xcb_flush(app->conn) > 0;
 }
 
+static uint8_t _sfte_x11_update_keymap(sfte_x11_app *app) {
+    int32_t device_id = xkb_x11_get_core_keyboard_device_id(app->conn);
+    if (device_id < 0) return 0;
+
+    if (device_id != app->xkb_device_id) {
+        const uint16_t events = XCB_XKB_EVENT_TYPE_NEW_KEYBOARD_NOTIFY |
+                                XCB_XKB_EVENT_TYPE_MAP_NOTIFY | XCB_XKB_EVENT_TYPE_STATE_NOTIFY;
+        const uint16_t map_parts = XCB_XKB_MAP_PART_KEY_TYPES | XCB_XKB_MAP_PART_KEY_SYMS |
+                                   XCB_XKB_MAP_PART_MODIFIER_MAP |
+                                   XCB_XKB_MAP_PART_EXPLICIT_COMPONENTS |
+                                   XCB_XKB_MAP_PART_KEY_ACTIONS | XCB_XKB_MAP_PART_VIRTUAL_MODS |
+                                   XCB_XKB_MAP_PART_VIRTUAL_MOD_MAP;
+        xcb_void_cookie_t cookie = xcb_xkb_select_events_checked(
+            app->conn, device_id, events, 0, events, map_parts, map_parts, NULL);
+        xcb_generic_error_t *err = xcb_request_check(app->conn, cookie);
+        if (err) {
+            free(err);
+            return 0;
+        }
+    }
+
+    struct xkb_keymap *keymap = xkb_x11_keymap_new_from_device(
+        app->xkb_context, app->conn, device_id, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap) return 0;
+    struct xkb_state *state = xkb_x11_state_new_from_device(keymap, app->conn, device_id);
+    xkb_keymap_unref(keymap);
+    if (!state) return 0;
+
+    xkb_state_unref(app->xkb_state);
+    app->xkb_state = state;
+    app->xkb_device_id = device_id;
+    return 1;
+}
+
+static uint8_t _sfte_x11_init_keyboard(sfte_x11_app *app) {
+    if (!xkb_x11_setup_xkb_extension(
+            app->conn, XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION,
+            XKB_X11_SETUP_XKB_EXTENSION_NO_FLAGS, NULL, NULL, &app->xkb_event, NULL))
+        return 0;
+    app->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    app->xkb_device_id = -1;
+    return app->xkb_context && _sfte_x11_update_keymap(app);
+}
+
+static uint8_t _sfte_x11_process_xkb_event(sfte_x11_app *app, const xcb_generic_event_t *event) {
+    // XKB notifs share one event code and carry subtype in second byte
+    switch (((const uint8_t *)event)[1]) {
+    case XCB_XKB_NEW_KEYBOARD_NOTIFY: {
+        const xcb_xkb_new_keyboard_notify_event_t
+            *kb = (const xcb_xkb_new_keyboard_notify_event_t *)event;
+
+        if ((kb->deviceID == app->xkb_device_id || kb->oldDeviceID == app->xkb_device_id) &&
+            (kb->changed & (XCB_XKB_NKN_DETAIL_KEYCODES | XCB_XKB_NKN_DETAIL_DEVICE_ID)))
+            return _sfte_x11_update_keymap(app);
+        break;
+    }
+    case XCB_XKB_MAP_NOTIFY: {
+        const xcb_xkb_map_notify_event_t *map = (const xcb_xkb_map_notify_event_t *)event;
+
+        if (map->deviceID == app->xkb_device_id) return _sfte_x11_update_keymap(app);
+        break;
+    }
+    case XCB_XKB_STATE_NOTIFY: {
+        const xcb_xkb_state_notify_event_t *state = (const xcb_xkb_state_notify_event_t *)event;
+
+        if (state->deviceID == app->xkb_device_id)
+            xkb_state_update_mask(app->xkb_state, state->baseMods, state->latchedMods,
+                                  state->lockedMods, state->baseGroup, state->latchedGroup,
+                                  state->lockedGroup);
+        break;
+    }
+    }
+
+    return 1;
+}
+
 static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
     if (app == NULL) return 0;
 
@@ -182,7 +263,7 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
     const uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     const uint32_t vals[] = {
         screen->black_pixel,
-        XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY,
+        XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_KEY_PRESS,
     };
 
     xcb_void_cookie_t cookie = xcb_create_window_checked(
@@ -218,6 +299,8 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
         return 0;
     }
 
+    if (!_sfte_x11_init_keyboard(app)) return 0;
+
     cookie = xcb_map_window_checked(app->conn, app->win_id);
     err = xcb_request_check(app->conn, cookie);
     if (err) {
@@ -232,6 +315,8 @@ static inline uint8_t _sfte_x11_load(sfte_x11_app *app) {
 
 static void _sfte_x11_free(sfte_x11_app *app) {
     _sfte_x11_close_pty(&app->pty);
+    xkb_state_unref(app->xkb_state);
+    xkb_context_unref(app->xkb_context);
     if (app->conn) xcb_disconnect(app->conn);
     SFTE_FREE(app->pxs);
     sfte_free(app->ctx);
@@ -282,7 +367,16 @@ static int _sfte_x11_process_events(sfte_x11_app *app) {
     xcb_generic_event_t *event;
     while ((event = xcb_poll_for_event(app->conn))) {
         int status = 0;
-        switch (event->response_type & 0x7f) {  // high bit marks events sent by other client
+        uint8_t type = event->response_type & 0x7f;  // High bit marks synthetic events.
+        switch (type) {
+        case XCB_KEY_PRESS: {
+            const xcb_key_press_event_t *key = (const xcb_key_press_event_t *)event;
+            if (key->event == app->win_id) {
+                sfte_xkb_process_key(app->ctx, app->xkb_state, key->detail);
+                app->needs_render = 1;
+            }
+            break;
+        }
         case XCB_CLIENT_MESSAGE: {
             const xcb_client_message_event_t *message = (const xcb_client_message_event_t *)event;
             status = message->window == app->win_id && message->type == app->wm_protocols &&
@@ -308,6 +402,9 @@ static int _sfte_x11_process_events(sfte_x11_app *app) {
             break;
         }
         case 0: status = -1; break;
+        default:
+            if (type == app->xkb_event && !_sfte_x11_process_xkb_event(app, event)) status = -1;
+            break;
         }
         free(event);
         if (status) return status;

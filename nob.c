@@ -93,8 +93,9 @@ static int compile(build_type build, backend_type backend) {
                    "sfte", "-lrt", "-lm", "-D_GNU_SOURCE", "-lutil", "-std=c11");
     append_backend_defs(&cmd, backend);
 
-    if (is_wayland) nob_cmd_append(&cmd, "-lwayland-client", "-lxkbcommon");
-    if (is_x11) nob_cmd_append(&cmd, "-lxcb");
+    if (is_wayland) nob_cmd_append(&cmd, "-lwayland-client");
+    if (is_x11) nob_cmd_append(&cmd, "-lxkbcommon-x11", "-lxcb-xkb", "-lxcb");
+    if (is_wayland || is_x11) nob_cmd_append(&cmd, "-lxkbcommon");
 
     if (build == BUILD_DEV)
         nob_cmd_append(&cmd, "-DSFTE_DEV_ENV", "-O0", "-g", "-fno-omit-frame-pointer",
